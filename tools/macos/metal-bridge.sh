@@ -84,6 +84,9 @@ static id<MTLFence> fence;
 static id<MTLFence> rfence;
 static int rfence_armed;
 static int render_barrier_pending;
+static _Atomic int probe_enabled;
+// Number of completed present submissions (accessed under submit_lock).
+static u64 probe_interval;
 static id<MTLResidencySet> residency;
 static id<MTLResidencySet> residency_wraps;
 static id<MTLResidencySet> residency_recent;
@@ -1322,6 +1325,11 @@ static NTSTATUS make_layer(void *p)
             }
             macdrv->on_main_thread(^{
                 layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+                const char *probe = getenv("MACBOX_METAL_FRAME_PROBE");
+                if (probe && (!strcmp(probe, "1") || !strcmp(probe, "2"))) {
+                    layer.framebufferOnly = NO;
+                    atomic_store(&probe_enabled, probe[0] - '0');
+                }
                 install_mouse_monitor_main();
             });
             app_nap_suppress(0);
@@ -1337,7 +1345,8 @@ static NTSTATUS make_layer(void *p)
 // The present pass: a full-screen triangle that samples the plane at the
 // nearest texel centre for each drawable pixel (composite.rs's rule), plus
 // an optional live FPS HUD pill (disable with MACBOX_METAL_FPS_OVERLAY=0).
-static id<MTLRenderPipelineState> present_pipeline, overlay_pipeline, fps_hud_pipeline;
+static id<MTLRenderPipelineState> present_pipeline, hdr_present_pipeline, overlay_pipeline, fps_hud_pipeline;
+static int present_scaler_output;
 struct fps_hud_uniform {
     float rect[4];
     float inv_target[4];
@@ -1356,6 +1365,12 @@ static NSString *const PRESENT_SOURCE = @
     "fragment float4 present_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
     "    return float4(plane.sample(s, v.uv).rgb, 1);\n"
+    "}\n"
+    "fragment float4 present_hdr(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
+    "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+    "    float3 c = max(plane.sample(s, v.uv).rgb, 0.0f);\n"
+    "    c = c / (1.0f + c);\n"
+    "    return float4(select(12.92f*c, 1.055f*pow(c, float3(1.0f/2.4f))-0.055f, c>0.0031308f), 1);\n"
     "}\n"
     "fragment float4 overlay_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
@@ -1684,6 +1699,11 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     d.fragmentFunction = [library newFunctionWithName:@"present_fragment"];
     d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
     present_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    if (present_scaler_output) {
+        d.fragmentFunction = [library newFunctionWithName:@"present_hdr"];
+        hdr_present_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+        if (!hdr_present_pipeline) fprintf(stderr, "macbox_metal: HDR presentation unavailable: %s\n", e.localizedDescription.UTF8String);
+    }
     // The overlay plane over it: lerp by the overlay's alpha (composite.rs).
     d.fragmentFunction = [library newFunctionWithName:@"overlay_fragment"];
     d.colorAttachments[0].blendingEnabled = YES;
@@ -1757,6 +1777,10 @@ static int mfx_is_depth_format(MTLPixelFormat f)
         || f == MTLPixelFormatDepth24Unorm_Stencil8;
 }
 
+// Diagnostic bypass for titles whose final scene plane loses the HDR pass.
+// Consume only an upscale submitted since the last present, under submit_lock.
+static id<MTLTexture> pending_scaler_output;
+
 static void mfx_fg_init(void)
 {
 #if MACBOX_HAVE_MFX_FG
@@ -1768,6 +1792,8 @@ static void mfx_fg_init(void)
     }
 #endif
     const char *fg = getenv("MACBOX_METALFX_FG");
+    const char *direct = getenv("MACBOX_PRESENT_SCALER_OUTPUT");
+    present_scaler_output = direct && !strcmp(direct, "1");
     if (fg && fg[0] && strcmp(fg, "0") != 0 && strcasecmp(fg, "false") != 0 && strcasecmp(fg, "off") != 0) {
         if (mfx_fg_ok) {
             mfx_fg_enabled = 1;
@@ -1907,6 +1933,104 @@ static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
 }
 #endif
 
+// Sample the middle 75% to avoid the window border and most HUD elements.
+// Only aggregate counts leave the GPU. Use the existing submission fences:
+// neither a CPU wait nor a full-size readback is needed.
+static void probe_texture(id<MTLCommandBuffer> cb, id<MTLTexture> tex,
+                          NSUInteger width, NSUInteger height, const char *stage)
+{
+    if (!atomic_load(&probe_enabled) || probe_interval % 120 || !tex) return;
+    static id<MTLComputePipelineState> pipeline;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"
+            "kernel void probe(texture2d<float, access::read> t [[texture(0)]], "
+            "device uint2 &out [[buffer(0)]], constant uint2 &extent [[buffer(1)]]) {"
+            "uint2 counts(0); for(uint y=0;y<16;++y) for(uint x=0;x<16;++x) {"
+            "uint2 p=(uint2(x,y)*6u+19u)*extent/128u; float3 c=t.read(p).rgb;"
+            "if(!all(isfinite(c))) counts.y++; else if(any(c>1.0f/255.0f)) counts.x++;"
+            "} out=counts; }";
+        MTLCompileOptions *options = [MTLCompileOptions new];
+        options.mathMode = MTLMathModeSafe;
+        NSError *err = nil;
+        id<MTLLibrary> lib = [device newLibraryWithSource:source options:options error:&err];
+        if (lib) pipeline = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"probe"] error:&err];
+        if (!pipeline) fprintf(stderr, "macbox_metal: frame probe unavailable: %s\n", err.localizedDescription.UTF8String);
+    });
+    if (!pipeline) return;
+    id<MTLBuffer> result = [device newBufferWithLength:2*sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    if (!result) return;
+    uint32_t extent[] = { (uint32_t)MIN(width, tex.width), (uint32_t)MIN(height, tex.height) };
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc waitForFence:fence];
+    if (rfence_armed) [enc waitForFence:rfence];
+    [enc setComputePipelineState:pipeline];
+    [enc setTexture:tex atIndex:0];
+    [enc setBuffer:result offset:0 atIndex:0];
+    [enc setBytes:extent length:sizeof(extent) atIndex:1];
+    [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+    [enc updateFence:fence];
+    [enc endEncoding];
+    u64 interval = probe_interval;
+    static u64 sequence; // submit_lock orders encodes, not completion handlers.
+    u64 seq = ++sequence;
+    id<MTLTexture> backing = tex.parentTexture ?: tex;
+    u64 resource = backing.gpuResourceID._impl;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        // The title submits command buffers with unretained references.
+        (void)[tex self];
+        if (done.status != MTLCommandBufferStatusCompleted) {
+            fprintf(stderr, "macbox_metal: frame-probe present=%llu stage=%s unavailable (GPU error)\n", interval, stage);
+            return;
+        }
+        const uint32_t *counts = result.contents;
+        fprintf(stderr, "macbox_metal: frame-probe present=%llu seq=%llu resource=%llu stage=%s lit=%u/256 nonfinite=%u\n",
+                interval, seq, resource, stage, counts[0], counts[1]);
+    }];
+}
+
+// Learn the actual scaler inputs, including rotating buffers, not every target
+// of the same size. Weak references do not change the texture eviction policy.
+static struct {
+    __weak id<MTLTexture> texture;
+    NSUInteger width, height;
+    MTLPixelFormat format;
+} probe_inputs[4];
+static unsigned probe_next;
+
+static void remember_probe_input(id<MTLTexture> tex, id<MTLTexture> view, NSUInteger w, NSUInteger h)
+{
+    if (atomic_load(&probe_enabled) != 2) return;
+    unsigned i = 0;
+    while (i < 4 && probe_inputs[i].texture != tex) i++;
+    if (i == 4) i = probe_next++ % 4;
+    probe_inputs[i].texture = tex;
+    probe_inputs[i].format = view.pixelFormat;
+    probe_inputs[i].width = w;
+    probe_inputs[i].height = h;
+}
+
+static void probe_boundary(id<MTLCommandBuffer> cb, const char *stage, const u64 *attachments)
+{
+    for (unsigned i = 0; i < 4; i++) {
+        id<MTLTexture> tex = probe_inputs[i].texture;
+        if (!tex) continue;
+        if (attachments) {
+            int match = 0;
+            for (int j = 0; j < 8; j++) {
+                const u64 *a = attachments + 5*j;
+                if (!a[0] || a[1] || ((a[2] >> 8) & 0xff)) continue;
+                id<MTLTexture> att = OBJ(a[0]);
+                if (att == tex || (att.parentTexture == tex && !att.parentRelativeLevel && !att.parentRelativeSlice)) match = 1;
+            }
+            if (!match) continue;
+        }
+        if (tex.pixelFormat != probe_inputs[i].format)
+            tex = [tex newTextureViewWithPixelFormat:probe_inputs[i].format];
+        probe_texture(cb, tex, probe_inputs[i].width, probe_inputs[i].height, stage);
+    }
+}
+
 static void present_fit_rect(
     id<MTLTexture> src, id<MTLTexture> target,
     MTLViewport *vp, MTLScissorRect *sc, int *letterboxed)
@@ -1992,7 +2116,14 @@ static NTSTATUS present(void *p)
         // be committed in the order its fence waits were encoded, or one
         // waits for an update committed after it and the queue stalls.
         pthread_mutex_lock(&submit_lock);
-        id<MTLTexture> present_src = src;
+        if (present_scaler_output) {
+            if (src && hdr_present_pipeline && src.width == pending_scaler_output.width
+                && src.height == pending_scaler_output.height) {
+                src = pending_scaler_output;
+                pipeline = hdr_present_pipeline;
+            }
+            pending_scaler_output = nil;
+        }
         int fg_seeded_this_frame = 0;
         int fg_paced_real = 0;
         double fg_pace_dt = 0.0;
@@ -2002,7 +2133,10 @@ static NTSTATUS present(void *p)
             NSUInteger snap_w = fg_snap_w, snap_h = fg_snap_h;
             fg_snap_w = 0;
             fg_snap_h = 0;
-            if (has_snap && src && pipeline && fg_depth_r32f && fg_motion_snap) {
+            // Only interpolate the direct HDR path when this frame supplied a
+            // scaler output. Otherwise the snapshot and scene may not correspond.
+            if (has_snap && src && pipeline && (!present_scaler_output || pipeline == hdr_present_pipeline)
+                && fg_depth_r32f && fg_motion_snap) {
 #if MACBOX_HAVE_MFX_FG
                 if (@available(macOS 26.0, *)) {
                     NSUInteger in_w = snap_w, in_h = snap_h;
@@ -2182,9 +2316,8 @@ static NTSTATUS present(void *p)
                                 attach_residency(cb_interp);
                                 [cb_interp commit];
 
-                                // Swap fg_prev_color <-> fg_curr_color for O(1) history handoff
-                                // and present the already-copied `cur_c` as the paced real frame.
-                                present_src = cur_c;
+                                // Swap history for the next interpolation. The real frame
+                                // still reads src: it must not depend on a successful FG copy.
                                 id<MTLTexture> tmp_t = fg_prev_color; fg_prev_color = fg_curr_color; fg_curr_color = tmp_t;
                                 u64 tmp_u;
                                 tmp_u = fg_prev_w; fg_prev_w = fg_curr_w; fg_curr_w = tmp_u;
@@ -2217,7 +2350,7 @@ static NTSTATUS present(void *p)
             }
         }
         id<MTLCommandBuffer> commands = [queue commandBuffer];
-        if (__builtin_expect(fg_seeded_this_frame && fg_seed_dst != nil && present_src != nil, 0)) {
+        if (__builtin_expect(fg_seeded_this_frame && fg_seed_dst != nil && src != nil, 0)) {
             commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
             id<MTLBlitCommandEncoder> sblit = [commands blitCommandEncoder];
             [sblit waitForFence:fence];
@@ -2226,14 +2359,16 @@ static NTSTATUS present(void *p)
                 rfence_armed = 0;
                 render_barrier_pending = 0;
             }
-            [sblit copyFromTexture:present_src sourceSlice:0 sourceLevel:0
+            [sblit copyFromTexture:src sourceSlice:0 sourceLevel:0
                       sourceOrigin:MTLOriginMake(0, 0, 0)
-                        sourceSize:MTLSizeMake(present_src.width, present_src.height, 1)
+                        sourceSize:MTLSizeMake(src.width, src.height, 1)
                          toTexture:fg_seed_dst destinationSlice:0 destinationLevel:0
                  destinationOrigin:MTLOriginMake(0, 0, 0)];
             [sblit updateFence:fence];
             [sblit endEncoding];
         }
+        if (atomic_load(&probe_enabled) && src)
+            probe_texture(commands, src, src.width, src.height, "present-input");
         id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
         // After every encoder submitted before it, and before the next frame
         // overwrites the presented texture (all untracked).
@@ -2245,7 +2380,7 @@ static NTSTATUS present(void *p)
         }
         if (pipeline) {
             [encoder setRenderPipelineState:pipeline];
-            [encoder setFragmentTexture:present_src atIndex:0];
+            [encoder setFragmentTexture:src atIndex:0];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             if (a->overlay && overlay_pipeline) {
                 [encoder setRenderPipelineState:overlay_pipeline];
@@ -2265,6 +2400,10 @@ static NTSTATUS present(void *p)
         rfence_armed = 0;
         render_barrier_pending = 0;
         [encoder endEncoding];
+        if (atomic_load(&probe_enabled)) {
+            probe_texture(commands, target, target.width, target.height, "display");
+            probe_interval++;
+        }
         int st_on = stats_enabled();
         u64 shown = a->frame;
         double committed = CACurrentMediaTime(), prev_committed = last_commit_at;
@@ -4007,6 +4146,7 @@ static NTSTATUS submit(void *p)
         u64 sub_enter_ns = stats_enabled() ? now_ns() : 0;
         pthread_mutex_lock(&submit_lock);
         u64 sub_locked_ns = sub_enter_ns ? now_ns() : 0;
+        int trace_inputs = atomic_load(&probe_enabled) == 2 && probe_interval % 120 == 0;
         id<MTLCommandBuffer> commands = [queue commandBufferWithUnretainedReferences];
         NSMutableArray *cb_retain = nil;
         id<MTLComputeCommandEncoder> compute = nil;
@@ -4113,9 +4253,9 @@ static NTSTATUS submit(void *p)
         } } while (0)
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cur_vp_n = 0; cur_sc_n = 0; memset(cur_vb_set, 0, sizeof(cur_vb_set)); } while (0)
-#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); }
-#define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; depth_scratch_dirty = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; }
-#define END_RENDER if (render) { [render updateFence:rfence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; has_cur_pass = 0; skip_next_pass = 0; rfence_armed = 1; gprof_cur = -1; RESET_RENDER_CACHE(); }
+#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); if (trace_inputs) probe_boundary(commands, "after-compute", NULL); }
+#define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; depth_scratch_dirty = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; if (trace_inputs) probe_boundary(commands, "after-blit", NULL); }
+#define END_RENDER if (render) { [render updateFence:rfence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; skip_next_pass = 0; rfence_armed = 1; gprof_cur = -1; RESET_RENDER_CACHE(); if (trace_inputs && has_cur_pass) probe_boundary(commands, "after-render-store", cur_pass_o); has_cur_pass = 0; }
 #define COMPUTE if (!compute) { END_BLIT END_RENDER \
             if (gprof_sb && gprof_nsamp + 2 <= GPROF_MAX_SAMPLES && gprof_rc < GPROF_MAX_RECS) { \
                 MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor]; \
@@ -5472,6 +5612,7 @@ static NTSTATUS submit(void *p)
                     ? [color_tex newTextureViewWithPixelFormat:MTLPixelFormatRGB9E5Float]
                     : color_tex;
                 if (!color_view) { ok = 0; break; }
+                remember_probe_input(color_tex, color_view, in_w, in_h);
                 if (color_view != color_tex) {
                     if (!cb_retain) cb_retain = [NSMutableArray new];
                     [cb_retain addObject:color_view];
@@ -5613,7 +5754,10 @@ static NTSTATUS submit(void *p)
                             // internal resources, ANE handoff, and completion handler are isolated
                             // from the title's unretained multi-pass command buffers.
                             id<MTLCommandBuffer> mfx_cb = [queue commandBuffer];
+                            probe_texture(mfx_cb, color_view, in_w, in_h, "temporal-input");
                             [mfx_temporal encodeToCommandBuffer:mfx_cb];
+                            if (present_scaler_output) pending_scaler_output = out_tex;
+                            probe_texture(mfx_cb, out_tex, out_w, out_h, "temporal-output");
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                 if (done.status == MTLCommandBufferStatusError) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
@@ -5759,7 +5903,10 @@ static NTSTATUS submit(void *p)
                             mfx_spatial.inputContentHeight = in_h;
                             mfx_spatial.fence = fence;
                             id<MTLCommandBuffer> mfx_cb = [queue commandBuffer];
+                            probe_texture(mfx_cb, color_view, in_w, in_h, "spatial-input");
                             [mfx_spatial encodeToCommandBuffer:mfx_cb];
+                            if (present_scaler_output) pending_scaler_output = out_tex;
+                            probe_texture(mfx_cb, out_tex, out_w, out_h, "spatial-output");
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                 if (done.status == MTLCommandBufferStatusError) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
@@ -5820,6 +5967,12 @@ static NTSTATUS submit(void *p)
                     [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                     GPROF_TAG(4);
                     compute_dirty = 0;
+                }
+                if (atomic_load(&probe_enabled) && probe_interval % 120 == 0) {
+                    END_COMPUTE END_BLIT
+                    id<MTLTexture> output_view = dst_rgb9e5
+                        ? [dst_tex newTextureViewWithPixelFormat:MTLPixelFormatRGB9E5Float] : dst_tex;
+                    probe_texture(commands, output_view, out_w, out_h, "converted-output");
                 }
                 break;
             }

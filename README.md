@@ -107,6 +107,8 @@ Most of these are **already set to their optimal values in `tools/macos/run.sh`*
 |---|---|---|---|
 | `MACBOX_LOG` | `error`, `warn`, `info`, `debug` | `warn` | Rust tracing log verbosity. |
 | `MACBOX_METAL_STATS` | `0`, `1`, `2` | `0` | `1`: prints per-frame Metal command/barrier/CPU/memory breakdowns every 5 s. **`2`**: also enables Apple Silicon hardware GPU pass timestamps (`gpu_ms/frame` and `gpu_hot/frame`). |
+| `MACBOX_METAL_FRAME_PROBE` | `0`, `1`, `2` | `0` | Every 120 real presents, log counts for 256 central samples of the scaler input, presentation input and drawable. `2` also follows up to four previously seen scaler inputs after matching render stores and at compute/blit encoder boundaries (not necessarily writes). Compare the same `present` and `resource` in `seq` order. `lit` counts samples with an RGB channel above 1/255; `nonfinite` counts invalid samples. No images are saved. |
+| `MACBOX_PRESENT_SCALER_OUTPUT` | `0`, `1` | `0` | Workaround for a black scene plane with valid MetalFX output: present the current same-size scaler output with SDR tone mapping and the separate overlay. Skips subsequent scene post-processing. With `--fg`, matching frames can also be interpolated before tone mapping; `--no-fg` shows only real frames. Frames without matching scaler output use normal presentation. |
 | `MACBOX_KEYS` | `'sec:Key:hold,...'` | unset | Scripted keypresses for automated pre-warming / testing (e.g. `MACBOX_KEYS='30:Enter:0.6'`). |
 
 ### Recommended Presets
