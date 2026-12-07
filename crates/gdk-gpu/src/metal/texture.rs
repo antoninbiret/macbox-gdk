@@ -266,8 +266,16 @@ pub(crate) fn under_memory_pressure() -> bool {
     wrapped.saturating_add(tex) >= ws.saturating_mul(58) / 100
 }
 
-/// Evicts cold, unreferenced non-target `MetalTexture`s (`live_slots == 0`) from
-/// `TEXTURES`, releasing their backing slots in `tex_heaps` back to Metal.
+// GPU reads through an unchanged descriptor do not touch last_used. A recorded
+// list can also retain a target without a descriptor; replacing its backing
+// would split subsequent reads from the writes in that list.
+fn cold_target(t: &Arc<MetalTexture>, frame: u64, min_age: u64) -> bool {
+    t.target && t.live_slots.load(Ordering::Acquire) == 0 && Arc::strong_count(t) == 1
+        && frame.saturating_sub(t.last_used.load(Ordering::Relaxed)) >= min_age
+}
+
+/// Evicts cold, unreferenced textures from `TEXTURES`, releasing their backing
+/// slots in `tex_heaps` back to Metal.
 pub(crate) fn evict_unused(frame: u64) {
     // Size the texture cache budget from both the emulated console's memory
     // footprint and the host GPU's recommended working set: large enough to
@@ -295,7 +303,7 @@ pub(crate) fn evict_unused(frame: u64) {
         let th = (console_ram / 4).clamp(512 << 20, 2 << 30);
         (uh, uh / 2, th, th.saturating_add(1 << 30), 768 << 20)
     };
-    let (live_b, unused_b, target_b, pressure, mut cands, mut target_cands) = {
+    let (live_b, unused_b, target_b, pressure, min_target_age, mut cands, mut target_cands) = {
         let (mut lb, mut ub, mut tb) = (0u64, 0u64, 0u64);
         for shard in &TEXTURES {
             let map = shard.read().unwrap_or_else(|e| e.into_inner());
@@ -337,68 +345,23 @@ pub(crate) fn evict_unused(frame: u64) {
         } else {
             600
         };
-        let overwrite_age: u64 = if target_heavy && pressure { 45 } else { 120 };
         let mut cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
-        let mut target_all: Vec<(u64, (MemoryKey, u64), usize, u64, usize)> = Vec::new();
+        let mut target_cands = Vec::new();
         for shard in &TEXTURES {
             let map = shard.read().unwrap_or_else(|e| e.into_inner());
             let Some(m) = map.as_ref() else { continue };
             for (&k, t) in m {
                 let lu = t.last_used.load(Ordering::Relaxed);
-                let ls = t.live_slots.load(Ordering::Acquire);
                 if t.target {
-                    if want_target {
-                        target_all.push((lu, k, t.memory, t.est_bytes, ls));
+                    if want_target && cold_target(t, frame, min_target_age) {
+                        target_cands.push((lu, k, t.memory, t.est_bytes));
                     }
-                } else if want_non_target && ls == 0 && frame.saturating_sub(lu) >= min_age {
+                } else if want_non_target && t.live_slots.load(Ordering::Acquire) == 0 && frame.saturating_sub(lu) >= min_age {
                     cands.push((lu, k, t.memory, t.est_bytes));
                 }
             }
         }
-        // Identify render targets that are safe to evict:
-        // 1. Unreferenced (`live_slots == 0`) targets older than `min_target_age`.
-        // 2. Aliased targets whose console memory `[mem, mem + est_bytes)` was
-        //    physically overwritten by a newer target (`newer.last_used > lu`)
-        //    and untouched for `>= 120` frames (mathematically dead even if a
-        //    stale bindless descriptor slot still names them).
-        // 3. Large (`>= 2 MiB`) cold targets untouched for `>= 600` frames
-        //    (menus, loading screens, previous scenes; small LUTs/probes stay).
-        let mut target_cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
-        if want_target && !target_all.is_empty() {
-            // Sort by console memory start for O(N log N) overlap detection.
-            let mut by_addr: Vec<(usize, usize, u64)> = target_all
-                .iter()
-                .filter(|&&(_, _, mem, sz, _)| mem != 0 && sz > 0)
-                .map(|&(lu, _, mem, sz, _)| (mem, mem.saturating_add(sz as usize), lu))
-                .collect();
-            by_addr.sort_unstable_by_key(|&(s, _, _)| s);
-            for &(lu, k, mem, sz, ls) in &target_all {
-                let age = frame.saturating_sub(lu);
-                if ls == 0 && age >= min_target_age {
-                    target_cands.push((lu, k, mem, sz));
-                    continue;
-                }
-                if mem != 0 && sz > 0 && age >= overwrite_age {
-                    let end = mem.saturating_add(sz as usize);
-                    // Check if any target starting before `end` overlaps `[mem, end)` with a newer `last_used`.
-                    let upper = by_addr.partition_point(|&(s, _, _)| s < end);
-                    let mut overwritten = false;
-                    for &(os, oe, olu) in by_addr[..upper].iter().rev() {
-                        if oe <= mem && os.saturating_add(64 << 20) < mem {
-                            break;
-                        }
-                        if os < end && oe > mem && olu > lu {
-                            overwritten = true;
-                            break;
-                        }
-                    }
-                    if overwritten {
-                        target_cands.push((lu, k, mem, sz));
-                    }
-                }
-            }
-        }
-        (lb, ub, tb, pressure, cands, target_cands)
+        (lb, ub, tb, pressure, min_target_age, cands, target_cands)
     };
     let over_hard = live_b + unused_b > hard_high || pressure;
     let unused_floor = if over_hard { 0 } else { (unused_low / 2).min(64 << 20) };
@@ -518,10 +481,7 @@ pub(crate) fn evict_unused(frame: u64) {
             let mut map = TEXTURES[s].write().unwrap_or_else(|e| e.into_inner());
             if let Some(m) = map.as_mut() {
                 for &(_, k, mem) in &to_evict[i..j] {
-                    let ok = m.get(&k).is_some_and(|t| {
-                        let age = frame.saturating_sub(t.last_used.load(Ordering::Relaxed));
-                        t.target && (age >= 120)
-                    });
+                    let ok = m.get(&k).is_some_and(|t| cold_target(t, frame, min_target_age));
                     if ok && let Some(t) = m.remove(&k) {
                         t.evicted.store(true, Ordering::Release);
                         by_remove.push((mem, k));
@@ -808,30 +768,22 @@ pub(crate) fn take_upload_stats(frames: f64) -> String {
     )
 }
 
-/// Records into `stream` the uploads viewed textures need in frame `frame`:
-/// every currently-bound texture never tried, every one the write watch saw
-/// written, and of the rest (untracked memory) the next [`CHECKS_PER_FRAME`]
-/// in turn whose checksum changed; the staging memory to keep until the GPU
-/// has run it.
-/// Phase 1 (single-threaded): attach trackers and take dirty pages in one
-/// batched `Tracked::take_many` hold so hundreds of dirty
-/// textures sharing pages do not contend on `GUARDS` one by one.
-fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, record_stats: bool) -> Vec<DirtyWork> {
-    let mut work: Vec<DirtyWork> = Vec::with_capacity(todo.len());
+/// Phase 1: attach new trackers and take dirty pages, batching the watch
+/// operations when several textures share the same pages.
+fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool) -> Vec<DirtyWork> {
+    let mut work = Vec::new();
     if todo.len() >= 2 {
-        struct PendingTracked {
+        struct Candidate {
             tex: Arc<MetalTexture>,
-            memory: usize,
             len: usize,
             tried: bool,
             mip_needed: bool,
+            active: bool,
         }
-        let mut pending: Vec<PendingTracked> = Vec::with_capacity(todo.len());
-        let t_trk = (timed && record_stats).then(std::time::Instant::now);
-        // Filter eligible textures and batch-attach write-watch trackers for all
-        // newly-seen ones (`tracked_state == 0`) in one `GUARDS.write()` hold.
-        let mut eligible: Vec<(Arc<MetalTexture>, usize, usize, bool, bool)> = Vec::with_capacity(todo.len());
-        let mut need_track_idx: Vec<usize> = Vec::new();
+        let t_trk = timed.then(std::time::Instant::now);
+        let mut eligible = Vec::with_capacity(todo.len());
+        let mut need_track_idx = Vec::new();
+        let mut track_reqs = Vec::new();
         for t in todo {
             if t.target || t.gpu_written.load(Ordering::Relaxed) {
                 continue;
@@ -841,7 +793,7 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
                 continue;
             }
             let Some(layout) = t.layout.as_ref() else { continue };
-            let (memory, len) = (t.memory, layout.size as usize);
+            let len = layout.size as usize;
             if len == 0 {
                 continue;
             }
@@ -850,24 +802,20 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
             if slices.saturating_mul(mips) == 0 {
                 continue;
             }
-            let tried = t.tried.load(Ordering::Relaxed);
-            let mip_needed = t.needs_mip_upload.swap(false, Ordering::AcqRel);
             if t.tracked_state.load(Ordering::Acquire) == 0 {
                 need_track_idx.push(eligible.len());
+                track_reqs.push((t.memory, len, true));
             }
-            eligible.push((t, memory, len, tried, mip_needed));
+            eligible.push(Candidate { tex: t, len, tried: false, mip_needed: false, active: false });
         }
-        if need_track_idx.len() >= 2 {
-            let reqs: Vec<(usize, usize, bool)> = need_track_idx
-                .iter()
-                .map(|&idx| (eligible[idx].1, eligible[idx].2, true))
-                .collect();
-            let made_list = crate::watch::track_many(&reqs);
-            let mut surplus: Vec<crate::watch::Tracked> = Vec::new();
+        if track_reqs.len() >= 2 {
+            let made_list = crate::watch::track_many(&track_reqs);
+            let mut surplus = Vec::new();
             let mut attached = 0u64;
             for (idx, made) in need_track_idx.into_iter().zip(made_list) {
-                let (ref t, memory, len, _, _) = eligible[idx];
-                let end = memory + len;
+                let Candidate { tex: t, len, .. } = &eligible[idx];
+                let memory = t.memory;
+                let end = memory + *len;
                 let made = match made {
                     Some(tr) if tr.untracked(memory, end).is_empty() => Some(tr),
                     Some(tr) => {
@@ -900,73 +848,62 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
             if !surplus.is_empty() {
                 crate::watch::Tracked::drop_many(surplus);
             }
-            if timed && record_stats && attached > 0 {
+            if timed && attached > 0 {
                 UP_TRACK_N.fetch_add(attached, Ordering::Relaxed);
             }
         }
-        for (t, memory, len, tried, mip_needed) in eligible {
-            let was_unattached = t.tracked_state.load(Ordering::Relaxed) == 0;
-            if t.ensure_tracked() {
-                if timed && record_stats && was_unattached {
-                    UP_TRACK_N.fetch_add(1, Ordering::Relaxed);
-                }
-                if t.uploading.swap(true, Ordering::Acquire) {
-                    if mip_needed {
-                        t.needs_mip_upload.store(true, Ordering::Release);
-                    }
-                    continue;
-                }
-                pending.push(PendingTracked { tex: t, memory, len, tried, mip_needed });
-            } else {
-                let sum = sampled_sum(memory, len);
-                if tried && !mip_needed && t.sum.load(Ordering::Relaxed) == sum {
-                    continue;
-                }
-                if t.uploading.swap(true, Ordering::Acquire) {
-                    if mip_needed {
-                        t.needs_mip_upload.store(true, Ordering::Release);
-                    }
-                    continue;
-                }
-                work.push(DirtyWork { tex: t, tracked: false, tried, copy: Vec::new(), zero: Vec::new(), sum });
+        eligible.retain_mut(|item| {
+            let t = &item.tex;
+            let was_unattached = timed && t.tracked_state.load(Ordering::Relaxed) == 0;
+            let tracked = t.ensure_tracked();
+            if tracked && was_unattached {
+                UP_TRACK_N.fetch_add(1, Ordering::Relaxed);
             }
-        }
+            if t.uploading.swap(true, Ordering::Acquire) {
+                return false;
+            }
+            // Only the upload owner consumes the mip request or takes pages.
+            item.tried = t.tried.load(Ordering::Relaxed);
+            item.mip_needed = t.needs_mip_upload.swap(false, Ordering::AcqRel);
+            if tracked {
+                return true;
+            }
+            let sum = sampled_sum(t.memory, item.len);
+            if item.tried && !item.mip_needed && t.sum.load(Ordering::Relaxed) == sum {
+                t.uploading.store(false, Ordering::Release);
+            } else {
+                work.push(DirtyWork { tex: t.clone(), tracked: false, tried: item.tried, copy: Vec::new(), zero: Vec::new(), sum });
+            }
+            false
+        });
         if let Some(t0) = t_trk {
             UP_TRACK_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
-        let t_take = (timed && record_stats).then(std::time::Instant::now);
-        if !pending.is_empty() {
-            let mut active: Vec<(usize, std::sync::MutexGuard<'_, Option<crate::watch::Tracked>>)> =
-                Vec::with_capacity(pending.len());
-            for (idx, item) in pending.iter().enumerate() {
-                let g = item.tex.tracked.lock().unwrap_or_else(|e| e.into_inner());
-                let keep = match g.as_ref() {
-                    Some(tr) => !(item.tried && !item.mip_needed && tr.clean()),
-                    None => false,
-                };
-                if keep {
-                    active.push((idx, g));
-                } else {
-                    drop(g);
-                    item.tex.uploading.store(false, Ordering::Release);
+        let t_take = timed.then(std::time::Instant::now);
+        let mut guards = Vec::with_capacity(eligible.len());
+        for item in &mut eligible {
+            let g = item.tex.tracked.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(tr) = g.as_ref() {
+                if !item.tried || item.mip_needed || !tr.clean() {
+                    item.active = true;
+                    let memory = item.tex.memory;
+                    guards.push((g, memory, memory + item.len));
+                    continue;
                 }
+            } else if item.mip_needed {
+                item.tex.needs_mip_upload.store(true, Ordering::Release);
             }
-            let taken = if !active.is_empty() {
-                let reqs: Vec<(&crate::watch::Tracked, usize, usize)> = active
-                    .iter()
-                    .map(|(idx, g)| {
-                        let item = &pending[*idx];
-                        (g.as_ref().unwrap(), item.memory, item.memory + item.len)
-                    })
-                    .collect();
+            drop(g);
+            item.tex.uploading.store(false, Ordering::Release);
+        }
+        if !guards.is_empty() {
+            let taken = {
+                let reqs: Vec<_> = guards.iter().map(|(g, from, to)| (g.as_ref().unwrap(), *from, *to)).collect();
                 crate::watch::Tracked::take_many(&reqs)
-            } else {
-                Vec::new()
             };
-            let active_indices: Vec<usize> = active.into_iter().map(|(idx, _)| idx).collect();
-            let mut slots: Vec<Option<PendingTracked>> = pending.into_iter().map(Some).collect();
-            for (idx, (copy, zero)) in active_indices.into_iter().zip(taken) {
-                let item = slots[idx].take().unwrap();
+            drop(guards);
+            work.reserve(taken.len());
+            for (item, (copy, zero)) in eligible.into_iter().filter(|item| item.active).zip(taken) {
                 if item.tried && !item.mip_needed && copy.is_empty() && zero.is_empty() {
                     item.tex.uploading.store(false, Ordering::Release);
                     continue;
@@ -978,10 +915,10 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
             UP_TAKE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
     } else {
-        let t_take = (timed && record_stats).then(std::time::Instant::now);
-        for t in todo {
-            if let Some(dw) = t.take_dirty(frame) {
-                work.push(dw);
+        let t_take = timed.then(std::time::Instant::now);
+        if let Some(t) = todo.into_iter().next() {
+            if let Some((tracked, tried, copy, zero, sum)) = t.take_dirty_inner(frame, false) {
+                work.push(DirtyWork { tex: t, tracked, tried, copy, zero, sum });
             }
         }
         if let Some(t0) = t_take {
@@ -1005,63 +942,23 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     if !HAS_UNTRIED.swap(false, Ordering::AcqRel) {
         return Vec::new();
     }
-    let todo: Vec<Arc<MetalTexture>> = {
+    let mut todo = {
         let mut q = UNTRIED.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *q)
     };
-    let filtered: Vec<Arc<MetalTexture>> = todo.into_iter().filter(|t| !t.gpu_written.load(Ordering::Relaxed)).collect();
-    let stale = filtered
-        .iter()
-        .filter(|t| t.tried.load(Ordering::Relaxed) && !t.needs_mip_upload.load(Ordering::Acquire))
-        .count();
-    STALE_BINDS.fetch_add(stale as u64, Ordering::Relaxed);
-    if filtered.is_empty() {
-        return Vec::new();
+    let mut stale = 0;
+    todo.retain(|t| {
+        if t.gpu_written.load(Ordering::Relaxed) {
+            return false;
+        }
+        stale += u64::from(t.tried.load(Ordering::Relaxed) && !t.needs_mip_upload.load(Ordering::Acquire));
+        true
+    });
+    if stale != 0 {
+        STALE_BINDS.fetch_add(stale, Ordering::Relaxed);
     }
-    let work = take_dirty_batch(frame, filtered, false, false);
-    if work.is_empty() {
-        return Vec::new();
-    }
-    if work.len() >= 2 {
-        let workers = work.len().min(rayon::current_num_threads().clamp(2, 8));
-        let mut buckets: Vec<Vec<&DirtyWork>> = (0..workers).map(|_| Vec::new()).collect();
-        for (i, dw) in work.iter().enumerate() {
-            buckets[i % workers].push(dw);
-        }
-        let results: Vec<(Vec<UploadCmd>, Option<Staging>)> = buckets
-            .into_par_iter()
-            .map(|slice| {
-                let mut cmds = Vec::new();
-                let mut batch = StagingBatch::default();
-                crate::watch::with_metal_physical_guard(|phys_map| {
-                    for dw in slice {
-                        dw.tex.detile_dirty_with_map(dw, &mut cmds, &mut batch, Some(phys_map));
-                    }
-                });
-                (cmds, batch.finish())
-            })
-            .collect();
-        let mut stagings = Vec::new();
-        for (cmds, staging) in results {
-            for c in cmds {
-                stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
-            }
-            if let Some(s) = staging {
-                stagings.push(s);
-            }
-        }
-        stagings
-    } else {
-        let mut cmds = Vec::new();
-        let mut batch = StagingBatch::default();
-        for dw in &work {
-            dw.tex.detile_dirty(dw, &mut cmds, &mut batch);
-        }
-        for c in cmds {
-            stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
-        }
-        batch.finish().into_iter().collect()
-    }
+    let work = take_dirty_batch(frame, todo, false);
+    transfer_uploads(&work, stream, false, false)
 }
 
 pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
@@ -1240,108 +1137,98 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     for t in &todo {
         t.checked.store(u64::MAX, Ordering::Relaxed);
     }
-    let work = take_dirty_batch(frame, todo, timed, true);
+    let work = take_dirty_batch(frame, todo, timed);
     if timed && !work.is_empty() {
         UP_WORK_N.fetch_add(work.len() as u64, Ordering::Relaxed);
     }
-    // Phase 2 (parallel): read memory, hash/detile dirty subresources/rows with
-    // zero `watch` locks held.
+    // Phase 2: read memory and detile outside the write-watch guard table.
     let t_detile = timed.then(std::time::Instant::now);
-    let out = if work.is_empty() {
-        Vec::new()
-    } else if work.len() >= 2 {
-        let workers = work.len().min(rayon::current_num_threads().clamp(2, 8));
-        // LPT greedy bin-packing by estimated dirty bytes so large new streams
-        // and multi-page updates balance evenly across workers (instead of
-        // letting large false-dirty textures skew bucket loads).
-        let mut order: Vec<(usize, u64)> = work
-            .iter()
-            .enumerate()
-            .map(|(i, dw)| {
-                let w = if dw.tried && dw.tracked {
-                    dw.copy
-                        .iter()
-                        .map(|&(a, b)| b.saturating_sub(a) as u64)
-                        .sum::<u64>()
-                        .max(4096)
-                } else {
-                    dw.tex.est_bytes.max(4096)
-                };
-                (i, w)
-            })
-            .collect();
-        order.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-        let mut buckets: Vec<Vec<&DirtyWork>> = (0..workers).map(|_| Vec::new()).collect();
-        let mut loads = vec![0u64; workers];
-        for (idx, weight) in order {
-            let best = loads
-                .iter()
-                .enumerate()
-                .min_by_key(|&(_, &l)| l)
-                .map_or(0, |(b, _)| b);
-            buckets[best].push(&work[idx]);
-            loads[best] = loads[best].saturating_add(weight);
-        }
-        let results: Vec<(Vec<UploadCmd>, Option<Staging>, u64)> = buckets
-            .into_par_iter()
-            .map(|slice| {
-                let mut cmds = Vec::new();
-                let mut batch = StagingBatch::default();
-                let mut false_dirty = 0u64;
-                crate::watch::with_metal_physical_guard(|phys_map| {
-                    for dw in slice {
-                        let before = cmds.len();
-                        dw.tex.detile_dirty_with_map(dw, &mut cmds, &mut batch, Some(phys_map));
-                        if cmds.len() == before {
-                            false_dirty += 1;
-                        }
-                    }
-                });
-                (cmds, batch.finish(), false_dirty)
-            })
-            .collect();
-        let mut stagings = Vec::new();
-        for (cmds, staging, false_dirty) in results {
-            if timed {
-                UP_FALSE_DIRTY_N.fetch_add(false_dirty, Ordering::Relaxed);
-                UP_CMDS_N.fetch_add(cmds.len() as u64, Ordering::Relaxed);
-                let b: u64 = cmds.iter().map(|c| c.image * u64::from(c.size[2].max(1))).sum();
-                UP_BYTES_N.fetch_add(b, Ordering::Relaxed);
-            }
-            for c in cmds {
-                stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
-            }
-            if let Some(s) = staging {
-                stagings.push(s);
-            }
-        }
-        stagings
-    } else {
-        let mut cmds = Vec::new();
-        let mut batch = StagingBatch::default();
-        let mut false_dirty = 0u64;
-        for dw in &work {
-            let before = cmds.len();
-            dw.tex.detile_dirty(dw, &mut cmds, &mut batch);
-            if cmds.len() == before {
-                false_dirty += 1;
-            }
-        }
-        if timed {
-            UP_FALSE_DIRTY_N.fetch_add(false_dirty, Ordering::Relaxed);
-            UP_CMDS_N.fetch_add(cmds.len() as u64, Ordering::Relaxed);
-            let b: u64 = cmds.iter().map(|c| c.image * u64::from(c.size[2].max(1))).sum();
-            UP_BYTES_N.fetch_add(b, Ordering::Relaxed);
-        }
-        for c in cmds {
-            stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
-        }
-        batch.finish().into_iter().collect()
-    };
+    let out = transfer_uploads(&work, stream, true, timed);
     if let Some(t0) = t_detile {
         UP_DETILE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
     out
+}
+
+fn transfer_uploads(work: &[DirtyWork], stream: &mut Stream, balance_by_bytes: bool, timed: bool) -> Vec<Staging> {
+    if work.is_empty() {
+        return Vec::new();
+    }
+    let mut stagings = Vec::new();
+    let (mut false_total, mut cmd_total, mut bytes_total) = (0, 0, 0);
+    let mut record = |(cmds, staging, false_dirty): (Vec<UploadCmd>, Option<Staging>, u64)| {
+        if timed {
+            false_total += false_dirty;
+            cmd_total += cmds.len() as u64;
+        }
+        for c in cmds {
+            if timed {
+                bytes_total += c.image * u64::from(c.size[2].max(1));
+            }
+            stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+        }
+        if let Some(s) = staging {
+            stagings.push(s);
+        }
+    };
+    if work.len() == 1 {
+        record(detile_uploads(work, timed));
+    } else {
+        const MAX_WORKERS: usize = 8;
+        let workers = work.len().min(rayon::current_num_threads().clamp(2, MAX_WORKERS));
+        let results: Vec<_> = if balance_by_bytes {
+            // Place heavy work first without weighting the whole allocation
+            // when only a few of its pages have to be checked.
+            let mut order: Vec<_> = work
+                .iter()
+                .map(|dw| {
+                    let weight = if dw.tried && dw.tracked {
+                        dw.copy.iter().map(|&(a, b)| b.saturating_sub(a) as u64).sum::<u64>()
+                    } else {
+                        dw.tex.est_bytes
+                    };
+                    (dw, weight.max(4096))
+                })
+                .collect();
+            order.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+            let mut buckets: [Vec<&DirtyWork>; MAX_WORKERS] = std::array::from_fn(|_| Vec::new());
+            let mut loads = [0u64; MAX_WORKERS];
+            for (dw, weight) in order {
+                let (best, load) = loads[..workers].iter_mut().enumerate().min_by_key(|(_, l)| **l).unwrap();
+                buckets[best].push(dw);
+                *load = load.saturating_add(weight);
+            }
+            buckets[..workers].par_iter().map(|bucket| detile_uploads(bucket.iter().copied(), timed)).collect()
+        } else {
+            (0..workers)
+                .into_par_iter()
+                .map(|i| detile_uploads(work.iter().skip(i).step_by(workers), timed))
+                .collect()
+        };
+        results.into_iter().for_each(record);
+    }
+    if timed {
+        UP_FALSE_DIRTY_N.fetch_add(false_total, Ordering::Relaxed);
+        UP_CMDS_N.fetch_add(cmd_total, Ordering::Relaxed);
+        UP_BYTES_N.fetch_add(bytes_total, Ordering::Relaxed);
+    }
+    stagings
+}
+
+fn detile_uploads<'a>(work: impl IntoIterator<Item = &'a DirtyWork>, timed: bool) -> (Vec<UploadCmd>, Option<Staging>, u64) {
+    let mut cmds = Vec::new();
+    let mut batch = StagingBatch::default();
+    let mut false_dirty = 0;
+    crate::watch::with_metal_physical_guard(|phys_map| {
+        for dw in work {
+            let before = cmds.len();
+            dw.tex.detile_dirty_inner(dw.tracked, dw.tried, &dw.copy, &dw.zero, dw.sum, &mut cmds, &mut batch, Some(phys_map));
+            if timed && cmds.len() == before {
+                false_dirty += 1;
+            }
+        }
+    });
+    (cmds, batch.finish(), false_dirty)
 }
 
 #[cfg(test)]
@@ -2022,6 +1909,29 @@ fn all_pages_unmapped(unmapped: &BTreeSet<usize>, a0: usize, b0: usize) -> bool 
     (a0 / page..b0.div_ceil(page)).all(|p| unmapped.contains(&p))
 }
 
+/// Merge the disjoint, sorted write-watch runs without building a page list.
+fn dirty_page_indices<'a>(
+    mut copy: &'a [(usize, usize)],
+    mut zero: &'a [(usize, usize)],
+    from: usize,
+    to: usize,
+    first_page: usize,
+) -> impl Iterator<Item = usize> + 'a {
+    const PAGE: usize = crate::watch::PAGE;
+    std::iter::from_fn(move || {
+        let next = match (copy.first(), zero.first()) {
+            (Some(c), Some(z)) if z.0 < c.0 => &mut zero,
+            (None, Some(_)) => &mut zero,
+            _ => &mut copy,
+        };
+        let (&(a, b), rest) = next.split_first()?;
+        *next = rest;
+        Some((a.max(from), b.min(to)))
+    })
+    .filter(|&(a, b)| a < b)
+    .flat_map(move |(a, b)| (a / PAGE - first_page)..(b.div_ceil(PAGE) - first_page))
+}
+
 /// Copies `len` bytes from title memory `src` into `dst`. When `direct_res` is
 /// true, the caller holds `watch::with_metal_physical_read` confirming
 /// `[src, src + len)` lies wholly inside a live committed Metal physical
@@ -2369,11 +2279,6 @@ impl MetalTexture {
         batch.finish()
     }
 
-    fn take_dirty(self: &Arc<Self>, frame: u64) -> Option<DirtyWork> {
-        let (tracked, tried, copy, zero, sum) = self.take_dirty_inner(frame, false)?;
-        Some(DirtyWork { tex: self.clone(), tracked, tried, copy, zero, sum })
-    }
-
     fn take_dirty_inner(&self, frame: u64, force_check: bool) -> Option<(bool, bool, Vec<(usize, usize)>, Vec<(usize, usize)>, u64)> {
         if self.target || self.gpu_written.load(Ordering::Relaxed) {
             return None;
@@ -2387,60 +2292,41 @@ impl MetalTexture {
         if len == 0 {
             return None;
         }
-        let tried = self.tried.load(Ordering::Relaxed);
-        let mip_needed = self.needs_mip_upload.swap(false, Ordering::AcqRel);
         let slices = if layout.desc.dimension == gdk_formats::texture::Dimension::Tex3d { 1 } else { self.depth_or_layers };
         let mips = self.mips.min(layout.mips.len() as u32);
         if slices.saturating_mul(mips) == 0 {
             return None;
         }
         let is_tracked = self.ensure_tracked();
-        let (copy, zero, sum) = if is_tracked {
-            let g = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(t) = g.as_ref() else { return None };
-            if tried && !mip_needed && t.clean() {
-                return None;
-            }
-            let (copy, zero) = t.take_split(memory, memory + len);
-            if tried && !mip_needed && copy.is_empty() && zero.is_empty() {
-                return None;
-            }
-            (copy, zero, 0)
-        } else {
-            let sum = sampled_sum(memory, len);
-            if tried && !mip_needed && self.sum.load(Ordering::Relaxed) == sum {
-                return None;
-            }
-            (Vec::new(), Vec::new(), sum)
-        };
         if self.uploading.swap(true, Ordering::Acquire) {
-            if mip_needed {
-                self.needs_mip_upload.store(true, Ordering::Release);
-            }
-            if is_tracked {
-                let g = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(t) = g.as_ref() {
-                    t.retry(&copy);
-                    t.retry(&zero);
-                }
-            }
             return None;
         }
-        Some((is_tracked, tried, copy, zero, sum))
-    }
-
-    fn detile_dirty(&self, dw: &DirtyWork, cmds: &mut Vec<UploadCmd>, batch: &mut StagingBatch) {
-        self.detile_dirty_inner(dw.tracked, dw.tried, &dw.copy, &dw.zero, dw.sum, cmds, batch, None);
-    }
-
-    fn detile_dirty_with_map(
-        &self,
-        dw: &DirtyWork,
-        cmds: &mut Vec<UploadCmd>,
-        batch: &mut StagingBatch,
-        phys_map: Option<&std::collections::BTreeMap<usize, usize>>,
-    ) {
-        self.detile_dirty_inner(dw.tracked, dw.tried, &dw.copy, &dw.zero, dw.sum, cmds, batch, phys_map);
+        let tried = self.tried.load(Ordering::Relaxed);
+        let mip_needed = self.needs_mip_upload.swap(false, Ordering::AcqRel);
+        let dirty = if is_tracked {
+            let g = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(t) = g.as_ref() {
+                if tried && !mip_needed && t.clean() {
+                    None
+                } else {
+                    let (copy, zero) = t.take_split(memory, memory + len);
+                    (!tried || mip_needed || !copy.is_empty() || !zero.is_empty()).then_some((true, tried, copy, zero, 0))
+                }
+            } else {
+                if mip_needed {
+                    self.needs_mip_upload.store(true, Ordering::Release);
+                }
+                None
+            }
+        } else {
+            let sum = sampled_sum(memory, len);
+            (!tried || mip_needed || self.sum.load(Ordering::Relaxed) != sum)
+                .then(|| (false, tried, Vec::new(), Vec::new(), sum))
+        };
+        if dirty.is_none() {
+            self.uploading.store(false, Ordering::Release);
+        }
+        dirty
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2483,11 +2369,19 @@ impl MetalTexture {
             if v == u8::MAX || u32::from(v) >= mips { 0 } else { u32::from(v) }
         }
         .max(self.base_mip);
-        let mut pre_dirty_pis: Vec<usize> = Vec::new();
+        let viewed_subresources = || {
+            (0..sub_count)
+                .step_by(mips as usize)
+                .flat_map(move |base| base + min_mip as usize..(base + mips as usize).min(sub_count))
+        };
+        let (mut viewed_lo, mut viewed_hi) = (len, 0usize);
+        let mut need_unhashed = false;
         if is_tracked {
-            for &(f, e) in copy {
-                for p in f / page..e.div_ceil(page) {
-                    st.unmapped.remove(&p);
+            if !st.unmapped.is_empty() {
+                for &(f, e) in copy {
+                    for p in f / page..e.div_ceil(page) {
+                        st.unmapped.remove(&p);
+                    }
                 }
             }
             for &(f, e) in zero {
@@ -2496,66 +2390,36 @@ impl MetalTexture {
                 }
             }
             if !tried && copy.is_empty() {
-                st.hashes.fill(1);
+                // An unseen mip still needs its first upload when a finer view appears.
+                for sub in viewed_subresources() {
+                    st.hashes[sub] = 1;
+                }
                 st.page_hashes.fill(1);
                 self.tried.store(true, Ordering::Relaxed);
                 self.uploading.store(false, Ordering::Release);
                 return;
             }
             if tried {
-                // Clamp dirty-page hashing to the byte range of viewed mips (`min_mip..mips`)
-                // before acquiring `with_metal_physical_read` / `WRAPS.read()` so writes
-                // touching only unviewed fine mips return immediately with zero locks.
-                let (mut viewed_lo, mut viewed_hi) = (usize::MAX, 0usize);
-                let mut need_unhashed = false;
-                for sub in 0..sub_count {
-                    if (sub as u32 % mips) >= min_mip {
-                        if st.hashes[sub] == 0 {
-                            need_unhashed = true;
-                        }
-                        let (a, b) = span(sub);
-                        if a < b {
-                            viewed_lo = viewed_lo.min(a);
-                            viewed_hi = viewed_hi.max(b);
-                        }
+                // Skip hashing writes entirely outside the currently viewed mips.
+                for sub in viewed_subresources() {
+                    need_unhashed |= st.hashes[sub] == 0;
+                    let (a, b) = span(sub);
+                    if a < b {
+                        viewed_lo = viewed_lo.min(a);
+                        viewed_hi = viewed_hi.max(b);
                     }
-                }
-                if viewed_lo < viewed_hi {
-                    let clamp_lo = memory + viewed_lo;
-                    let clamp_hi = memory + viewed_hi;
-                    for &(f, e) in copy.iter().chain(zero) {
-                        let a = f.max(clamp_lo);
-                        let b = e.min(clamp_hi);
-                        if a >= b {
-                            continue;
-                        }
-                        let lo = a / page;
-                        let hi = b.div_ceil(page);
-                        for p in lo..hi {
-                            if p >= first_page && p - first_page < num_pages {
-                                pre_dirty_pis.push(p - first_page);
-                            }
-                        }
-                    }
-                    pre_dirty_pis.sort_unstable();
-                    pre_dirty_pis.dedup();
-                }
-                if pre_dirty_pis.is_empty() && !need_unhashed {
-                    self.uploading.store(false, Ordering::Release);
-                    return;
                 }
             }
         }
-        let mut tiled_vec = TILED.with(|buf| buf.take());
-        let ensure_tiled = |v: &mut Vec<u8>| {
-            if v.len() < len {
-                v.resize(len, 0);
-            }
-        };
+        let mut dirty_pages = dirty_page_indices(copy, zero, memory + viewed_lo, memory + viewed_hi, first_page).peekable();
+        if is_tracked && tried && !need_unhashed && dirty_pages.peek().is_none() {
+            self.uploading.store(false, Ordering::Release);
+            return;
+        }
         let mut run_with_phys = |in_direct_res: bool| {
         // Snapshot live wrapped spans under one `WRAPS.read()` hold instead of
         // taking `WRAPS.read()` per dirty page and per subresource.
-        let wrapped_spans: Vec<(usize, usize)> = if in_direct_res {
+        let wrapped_spans = if is_tracked && in_direct_res {
             super::memory::wrapped_spans_in(memory, memory + len)
         } else {
             Vec::new()
@@ -2575,14 +2439,11 @@ impl MetalTexture {
             // On re-uploads, hash each touched 64 KiB page slice directly (for
             // direct reservations) or via L1-hot `PAGE_SCRATCH` first so
             // false-dirty and unchanged re-faults skip `TILED`, detiling and blits.
-            let real_changed: Vec<(usize, usize)> = if tried && !pre_dirty_pis.is_empty() {
+            let real_changed = if dirty_pages.peek().is_some() {
                 if in_direct_res {
-                    for &pi in &pre_dirty_pis {
+                    for pi in dirty_pages.by_ref() {
                         let p = first_page + pi;
                         let (off_lo, off_hi) = page_range(pi);
-                        if off_lo >= off_hi {
-                            continue;
-                        }
                         let new_hash = if st.unmapped.contains(&p) || span_unwrapped(memory + off_lo, memory + off_hi) {
                             1
                         } else {
@@ -2604,12 +2465,9 @@ impl MetalTexture {
                         if scratch.len() < page {
                             scratch.resize(page, 0);
                         }
-                        for &pi in &pre_dirty_pis {
+                        for pi in dirty_pages.by_ref() {
                             let p = first_page + pi;
                             let (off_lo, off_hi) = page_range(pi);
-                            if off_lo >= off_hi {
-                                continue;
-                            }
                             let new_hash = if st.unmapped.contains(&p) {
                                 1
                             } else {
@@ -2643,16 +2501,21 @@ impl MetalTexture {
             let overlaps = |runs: &[(usize, usize)], a: usize, b: usize| {
                 runs.iter().any(|&(f, e)| f < b && a < e)
             };
-            for sub in 0..sub_count {
+            // Equal dirty pages say nothing about newly viewed, never-uploaded mips.
+            if tried && !need_unhashed && real_changed.is_empty() {
+                self.sum.store(sum, Ordering::Relaxed);
+                self.uploading.store(false, Ordering::Release);
+                return;
+            }
+            for sub in viewed_subresources() {
                 let (slice, mip) = (sub as u32 / mips, sub as u32 % mips);
-                if mip < min_mip {
-                    continue;
-                }
                 let (a, b) = span(sub);
-                let unmapped_all = all_pages_unmapped(&st.unmapped, memory + a, memory + b)
-                    || span_unwrapped(memory + a, memory + b);
+                let unmapped_all = || {
+                    all_pages_unmapped(&st.unmapped, memory + a, memory + b)
+                        || span_unwrapped(memory + a, memory + b)
+                };
                 if !tried || st.hashes[sub] == 0 {
-                    if unmapped_all {
+                    if unmapped_all() {
                         st.hashes[sub] = 1;
                         let p0 = (memory + a) / page;
                         let p1 = (memory + b).div_ceil(page);
@@ -2673,7 +2536,7 @@ impl MetalTexture {
                 if real_changed.is_empty() || !overlaps(&real_changed, a, b) {
                     continue;
                 }
-                if st.hashes[sub] == 1 && unmapped_all {
+                if st.hashes[sub] == 1 && unmapped_all() {
                     continue;
                 }
                 let depth = layout.subresource_depth(mip);
@@ -2721,41 +2584,37 @@ impl MetalTexture {
         // Coalesce needed tiled spans; when inside a direct Metal physical
         // reservation with no unmapped pages in those spans, read/detile
         // directly from title memory with zero `TILED` scratch copy.
-        let mut raw_spans: Vec<(usize, usize)> = Vec::with_capacity(plan.len());
-        for &(sub, ref band) in &plan {
-            let (a, b) = match band {
-                Some((_, tr)) => (tr.start.min(len), tr.end.min(len)),
-                None => span(sub),
-            };
-            if a < b {
-                raw_spans.push((a, b));
-            }
-        }
-        raw_spans.sort_unstable();
-        let mut merged_spans: Vec<(usize, usize)> = Vec::with_capacity(raw_spans.len());
-        for (a, b) in raw_spans {
-            match merged_spans.last_mut() {
-                Some((_, end)) if a <= *end => *end = (*end).max(b),
-                _ => merged_spans.push((a, b)),
-            }
-        }
+        let needed_span = |&(sub, ref band): &(usize, Band)| match band {
+            Some((_, tr)) => (tr.start.min(len), tr.end.min(len)),
+            None => span(sub),
+        };
         let use_direct = in_direct_res
             && (st.unmapped.is_empty()
-                || merged_spans.iter().all(|&(a, b)| {
-                    st.unmapped
-                        .range((memory + a) / page..(memory + b).div_ceil(page))
-                        .next()
-                        .is_none()
+                || plan.iter().map(needed_span).all(|(a, b)| {
+                    a >= b || st.unmapped.range((memory + a) / page..(memory + b).div_ceil(page)).next().is_none()
                 }));
+        let mut tiled_vec = Vec::new();
         let tiled: &[u8] = if use_direct {
             // SAFETY: `with_metal_physical_read` holds a shared lock over a live
             // committed direct-mapped Metal physical reservation covering `[memory, memory + len)`.
             unsafe { std::slice::from_raw_parts(memory as *const u8, len) }
         } else {
-            ensure_tiled(&mut tiled_vec);
-            let dst = &mut tiled_vec[..len];
-            for (a, b) in merged_spans {
-                read_span(dst, memory, a, b, &st.unmapped, in_direct_res);
+            tiled_vec = TILED.with(|buf| buf.take());
+            if tiled_vec.len() < len {
+                tiled_vec.resize(len, 0);
+            }
+            let mut spans: Vec<_> = plan.iter().map(needed_span).filter(|&(a, b)| a < b).collect();
+            spans.sort_unstable();
+            spans.dedup_by(|next, current| {
+                if next.0 <= current.1 {
+                    current.1 = current.1.max(next.1);
+                    true
+                } else {
+                    false
+                }
+            });
+            for (a, b) in spans {
+                read_span(&mut tiled_vec[..len], memory, a, b, &st.unmapped, in_direct_res);
             }
             &tiled_vec[..len]
         };
@@ -2921,6 +2780,14 @@ impl MetalTexture {
             }
             let _ = uploaded_any;
         }
+        if !use_direct {
+            TILED.with(|buf| {
+                let mut slot = buf.borrow_mut();
+                if tiled_vec.capacity() > slot.capacity() {
+                    *slot = tiled_vec;
+                }
+            });
+        }
         self.tried.store(true, Ordering::Relaxed);
         self.sum.store(sum, Ordering::Relaxed);
         self.uploading.store(false, Ordering::Release);
@@ -2930,18 +2797,33 @@ impl MetalTexture {
         } else {
             crate::watch::with_metal_physical_read(memory, len, run_with_phys);
         }
-        TILED.with(|buf| {
-            let mut slot = buf.borrow_mut();
-            if tiled_vec.capacity() > slot.capacity() {
-                *slot = tiled_vec;
-            }
-        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bound_or_recorded_render_target_is_not_cold_even_after_many_frames() {
+        if super::super::metal().is_none() {
+            println!("SKIPPED render target eviction: no Metal bridge");
+            return;
+        }
+        let (memory, mut desc) = crate::resource::texture_memory(crate::resource::test_texture(1024, 1024, 28, 1)).unwrap();
+        desc.flags |= RENDER_TARGET;
+        let t = Arc::new(make(memory as usize, &desc, 0, 0).unwrap());
+        add_slot(&t);
+        let frame = crate::frame::current() + 1000;
+        assert!(!cold_target(&t, frame, 120));
+        let recorded = t.clone();
+        remove_slot(&t);
+        assert!(!cold_target(&t, frame, 120));
+        drop(recorded);
+        let last = t.last_used.load(Ordering::Relaxed);
+        assert!(!cold_target(&t, last + 119, 120));
+        assert!(cold_target(&t, last + 120, 120));
+    }
 
     #[test]
     fn the_sampled_checksum_sees_a_changed_sample_and_is_never_zero() {
@@ -2952,6 +2834,59 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(a, 0);
         assert_ne!(b, 0);
+    }
+
+    #[test]
+    fn a_finer_mip_uploads_even_with_no_dirty_pages() {
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED clean tracked mip refresh: no Metal bridge");
+            return;
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const PAGE: usize = crate::watch::PAGE;
+        const TEXELS: usize = 64 * 64 * 4;
+        let (_, mut desc) = crate::resource::texture_memory(crate::resource::test_texture(64, 64, 28, 1)).unwrap();
+        desc.mip_levels = 2;
+        let layout = crate::resource::texture_layout(&desc).expect("RGBA8 layout");
+        let len = (layout.planes[0].layout.size as usize).next_multiple_of(PAGE);
+        // SAFETY: fresh allocations of ours; `dst` is retained until the GPU download finishes.
+        let (src, dst) = unsafe {
+            (
+                VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE).cast::<u8>(),
+                VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>(),
+            )
+        };
+        assert!(!src.is_null() && !dst.is_null());
+        // SAFETY: the source is committed and not yet guarded.
+        unsafe { src.write_bytes(0x73, len) };
+        let tex = Arc::new(make(src as usize, &desc, 0, 0).expect("Metal texture"));
+        note_viewed_mip(&tex, 1);
+        let mut stream = Stream::default();
+        let work = take_dirty_batch(1, vec![tex.clone(), tex.clone()], false);
+        let coarse = transfer_uploads(&work, &mut stream, false, false);
+        let serial = m.submit(&mut stream).expect("submit coarse mip upload");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        drop(work);
+        drop(coarse);
+        assert!(tex.tracked.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|t| t.clean()));
+
+        let mut stream = Stream::default();
+        let fine = tex.refresh_now(1, &mut stream);
+        let wrapped = m.wrap(dst, PAGE).expect("readback buffer");
+        stream.download(tex.handle, 0, 0, [0; 3], [64, 64, 1], wrapped.handle, 0, 256, TEXELS as u64);
+        let serial = m.submit(&mut stream).expect("submit fine mip upload and readback");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        // SAFETY: the GPU has finished writing the allocation.
+        assert!(unsafe { std::slice::from_raw_parts(dst, TEXELS) }.iter().all(|&b| b == 0x73));
+        drop(fine);
+        drop(tex.take_tracked());
+        drop(tex);
+        m.release(wrapped.handle);
+        // SAFETY: ours, no longer used.
+        unsafe {
+            VirtualFree(src.cast(), 0, MEM_RELEASE);
+            VirtualFree(dst.cast(), 0, MEM_RELEASE);
+        }
     }
 
     #[test]

@@ -736,28 +736,45 @@ impl MetalHeap {
         self.sync_changed(slots);
     }
 
-    fn scan_changed_ranges(&self, ranges: &[(u32, u32)], start: u64, step: u64) -> (Vec<(u32, u64)>, u64) {
-        let mut changed = Vec::with_capacity(256);
+    fn scan_changed_ranges(keys: &[AtomicU64], ranges: &[(u32, u32)], start: u64, step: u64) -> (Vec<(u32, u64)>, u64) {
+        let mut changed = Vec::new();
         let mut scanned = 0u64;
-        let step_u = step as usize;
+        let key_diff = |slot_key: &AtomicU64, handle: u64| {
+            // SAFETY: the caller verified the memory for these slots is mapped; each
+            // slot is at least 16 bytes (tag at +0, index and generation at +4..+12).
+            let raw = unsafe { (handle as *const u128).read_unaligned() };
+            let expected = if (raw as u32) == VIEW_TAG { (raw >> 32) as u64 } else { 0 };
+            slot_key.load(Ordering::Relaxed) ^ expected
+        };
         for &(first, last) in ranges {
-            let end = last.min(self.count);
+            let end = last.min(keys.len() as u32);
             if first >= end {
                 continue;
             }
-            let keys = &self.keys[first as usize..end as usize];
-            scanned += keys.len() as u64;
-            let mut ptr = (start + u64::from(first) * step) as *const u8;
-            for (off, slot_key) in keys.iter().enumerate() {
-                // SAFETY: caller verified the region containing `[first, end)` is mapped,
-                // and every descriptor slot is at least 16 bytes (tag at +0, [i, gen] at +4..+12).
-                let raw = unsafe { ptr.cast::<u128>().read_unaligned() };
-                let expected = if (raw as u32) == VIEW_TAG { (raw >> 32) as u64 } else { 0 };
-                if slot_key.load(Ordering::Relaxed) != expected {
-                    changed.push((first + off as u32, ptr as u64));
+            let range = &keys[first as usize..end as usize];
+            scanned += range.len() as u64;
+            let mut index = first;
+            let mut handle = start + u64::from(first) * step;
+            let (blocks, tail) = range.as_chunks::<4>();
+            for block in blocks {
+                let diffs: [u64; 4] = std::array::from_fn(|lane| key_diff(&block[lane], handle + lane as u64 * step));
+                // Most slots on a dirty page are unchanged: take one branch per block
+                // on that path, and look at the individual lanes only on a mismatch.
+                if (diffs[0] | diffs[1] | diffs[2] | diffs[3]) != 0 {
+                    for (lane, diff) in diffs.into_iter().enumerate() {
+                        if diff != 0 {
+                            changed.push((index + lane as u32, handle + lane as u64 * step));
+                        }
+                    }
                 }
-                // SAFETY: advancing across slots in `[first, end)`.
-                ptr = unsafe { ptr.add(step_u) };
+                index += 4;
+                handle += 4 * step;
+            }
+            for (lane, slot_key) in tail.iter().enumerate() {
+                let at = handle + lane as u64 * step;
+                if key_diff(slot_key, at) != 0 {
+                    changed.push((index + lane as u32, at));
+                }
             }
         }
         (changed, scanned)
@@ -769,7 +786,7 @@ impl MetalHeap {
     /// and sharded `USES` updates across all ranges.
     pub(crate) fn sync_ranges(&self, ranges: &[(u32, u32)], start: u64, step: u64) {
         let timed = crate::metal::queue::stats_timing_on();
-        let (changed, scanned) = self.scan_changed_ranges(ranges, start, step);
+        let (changed, scanned) = Self::scan_changed_ranges(&self.keys, ranges, start, step);
         if changed.is_empty() {
             if timed {
                 super::note_metal_sync_detail(scanned, 0, 0);
@@ -798,7 +815,7 @@ impl MetalHeap {
                 let chunk = ranges.len().div_ceil(workers);
                 ranges
                     .par_chunks(chunk)
-                    .map(|slice| self.scan_changed_ranges(slice, start, step))
+                    .map(|slice| Self::scan_changed_ranges(&self.keys, slice, start, step))
                     .collect()
             } else {
                 // Split few large contiguous ranges into even chunks so Rayon workers stay busy.
@@ -813,7 +830,7 @@ impl MetalHeap {
                     }
                 }
                 sub.par_iter()
-                    .map(|&r| self.scan_changed_ranges(std::slice::from_ref(&r), start, step))
+                    .map(|r| Self::scan_changed_ranges(&self.keys, std::slice::from_ref(r), start, step))
                     .collect()
             };
             let total_changed: usize = parts.iter().map(|(c, _)| c.len()).sum();
@@ -825,7 +842,7 @@ impl MetalHeap {
             }
             (merged, total_scanned)
         } else {
-            self.scan_changed_ranges(ranges, start, step)
+            Self::scan_changed_ranges(&self.keys, ranges, start, step)
         };
         if changed.is_empty() {
             if timed {
@@ -1529,10 +1546,10 @@ impl MetalHeap {
             return;
         }
         let me = self as *const MetalHeap as usize;
-        let mut slots = LATE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-        *slots.get_or_insert_with(HashMap::new).entry((me, index)).or_default() += 1;
+        let mut late = LATE.lock().unwrap_or_else(|e| e.into_inner());
+        *late.slots.entry((me, index)).or_default() += 1;
         self.late_bits[i >> 6].fetch_or(bit, Ordering::Release);
-        LATE.lock().unwrap_or_else(|e| e.into_inner()).push((me, index, entry, old.cloned()));
+        late.entries.push((me, index, entry, old.cloned()));
         LATE_WRITES.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -1767,11 +1784,13 @@ fn forget_uses(wrap_id: u64) -> Vec<Arc<TypedView>> {
 
 type LateEntry = (usize, u32, Entry, Option<Arc<crate::metal::texture::MetalTexture>>);
 
-/// Entries for the GPU to write ([`MetalHeap::set`]): heap, slot, entry,
-/// and the texture the slot viewed.
-static LATE: Mutex<Vec<LateEntry>> = Mutex::new(Vec::new());
-/// Per (heap, slot): entries the GPU has yet to write.
-static LATE_SLOTS: Mutex<Option<HashMap<(usize, u32), u32>>> = Mutex::new(None);
+#[derive(Default)]
+struct LateQueue {
+    entries: Vec<LateEntry>,
+    // Includes drained entries until their GPU submission completes.
+    slots: HashMap<(usize, u32), u32>,
+}
+static LATE: std::sync::LazyLock<Mutex<LateQueue>> = std::sync::LazyLock::new(Mutex::default);
 /// Entries made late, since the last [`take_late_writes`].
 static LATE_WRITES: AtomicU64 = AtomicU64::new(0);
 
@@ -1781,7 +1800,7 @@ pub(crate) fn take_late_writes() -> u64 {
 
 /// Whether entries wait to be recorded for the GPU ([`take_late`]).
 pub(crate) fn has_late() -> bool {
-    !LATE.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    !LATE.lock().unwrap_or_else(|e| e.into_inner()).entries.is_empty()
 }
 
 /// Entries a submission writes: their slots take entries at once again
@@ -1790,16 +1809,15 @@ pub(crate) struct Published(Vec<(Arc<MetalHeap>, u32, Option<Arc<crate::metal::t
 
 impl Drop for Published {
     fn drop(&mut self) {
-        let mut slots = LATE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut late = LATE.lock().unwrap_or_else(|e| e.into_inner());
         for (h, index, _) in &self.0 {
-            written(&mut slots, Arc::as_ptr(h) as usize, *index, Some(h));
+            written(&mut late.slots, Arc::as_ptr(h) as usize, *index, Some(h));
         }
     }
 }
 
 /// One of slot `index`'s late entries was written (or its heap `h` went).
-fn written(slots: &mut Option<HashMap<(usize, u32), u32>>, heap: usize, index: u32, h: Option<&MetalHeap>) {
-    let Some(map) = slots.as_mut() else { return };
+fn written(map: &mut HashMap<(usize, u32), u32>, heap: usize, index: u32, h: Option<&MetalHeap>) {
     let Some(n) = map.get_mut(&(heap, index)) else { return };
     *n -= 1;
     if *n == 0 {
@@ -1814,11 +1832,12 @@ fn written(slots: &mut Option<HashMap<(usize, u32), u32>>, heap: usize, index: u
 /// Heap `heap` went: its entries are not written, nor into a heap made at
 /// its address.
 fn forget_late(heap: usize) {
-    let mut slots = LATE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-    let gone: Vec<LateEntry> = LATE.lock().unwrap_or_else(|e| e.into_inner()).extract_if(.., |e| e.0 == heap).collect();
+    let mut late = LATE.lock().unwrap_or_else(|e| e.into_inner());
+    let gone: Vec<_> = late.entries.extract_if(.., |e| e.0 == heap).collect();
     for &(h, index, ..) in &gone {
-        written(&mut slots, h, index, None);
+        written(&mut late.slots, h, index, None);
     }
+    drop(late);
 }
 
 /// Records into `stream`, after the uploads it holds, the GPU's writes of
@@ -1827,52 +1846,62 @@ fn forget_late(heap: usize) {
 pub(crate) fn take_late(stream: &mut crate::metal::Stream) -> Option<crate::metal::texture::Staging> {
     let (late, heaps) = {
         let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-        let late = std::mem::take(&mut *LATE.lock().unwrap_or_else(|e| e.into_inner()));
-        let heaps: HashMap<usize, Arc<MetalHeap>> =
-            late.iter().filter_map(|&(h, ..)| Some((h, live.as_ref()?.get(&h)?.upgrade()?))).collect();
+        let late = std::mem::take(&mut LATE.lock().unwrap_or_else(|e| e.into_inner()).entries);
+        let mut heaps = HashMap::new();
+        if let Some(live) = live.as_ref() {
+            for &(h, ..) in &late {
+                if let std::collections::hash_map::Entry::Vacant(slot) = heaps.entry(h)
+                    && let Some(heap) = live.get(&h).and_then(Weak::upgrade)
+                {
+                    slot.insert(heap);
+                }
+            }
+        }
         (late, heaps)
     };
     if late.is_empty() {
         return None;
     }
-    let mut last = std::collections::BTreeMap::new();
+    let mut writes = Vec::with_capacity(late.len());
     let mut kept = Vec::with_capacity(late.len());
-    {
-        let mut slots = LATE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-        for (heap, index, entry, old) in late {
-            match heaps.get(&heap) {
-                Some(h) => {
-                    last.insert((heap, index), entry);
-                    kept.push((h.clone(), index, old));
-                }
-                None => written(&mut slots, heap, index, None),
-            }
+    for (heap, index, entry, old) in late {
+        if let Some(h) = heaps.get(&heap) {
+            writes.push(((heap, index), entry));
+            kept.push((h.clone(), index, old));
+        } else {
+            let mut queue = LATE.lock().unwrap_or_else(|e| e.into_inner());
+            written(&mut queue.slots, heap, index, None);
         }
     }
+    // Stable sort preserves enqueue order for rewrites. Compact in place;
+    // keep the last descriptor but retain *all* old resources in Published.
+    writes.sort_by_key(|&(key, _)| key);
+    writes.dedup_by(|later, earlier| {
+        if later.0 != earlier.0 { return false; }
+        earlier.1 = later.1;
+        true
+    });
     let published = Published(kept);
-    if last.is_empty() {
+    if writes.is_empty() {
         return None;
     }
     let size = size_of::<Entry>();
-    let Some((buffer, at, mut staging)) = crate::metal::texture::stage(last.len() * size) else {
-        for (&(heap, index), &entry) in &last {
+    let Some((buffer, at, mut staging)) = crate::metal::texture::stage(writes.len() * size) else {
+        for &((heap, index), entry) in &writes {
             // SAFETY: inside a live heap's entries.
             unsafe { write_entry(heaps[&heap].entries.add(index as usize), entry) };
         }
         return None;
     };
-    let mut runs: Vec<(usize, u32, usize, u32)> = Vec::new();
-    for (k, (&(heap, index), &entry)) in last.iter().enumerate() {
-        // SAFETY: inside the staging memory, page-aligned.
-        unsafe { at.cast::<Entry>().add(k).write(entry) };
-        match runs.last_mut() {
-            Some((h, first, _, n)) if *h == heap && *first + *n == index => *n += 1,
-            _ => runs.push((heap, index, k, 1)),
+    let mut k = 0;
+    for run in writes.chunk_by(|a, b| a.0.0 == b.0.0 && b.0.1 - a.0.1 == 1) {
+        let ((heap, first), _) = run[0];
+        for (i, &(_, entry)) in run.iter().enumerate() {
+            // SAFETY: staging has room for every unique slot.
+            unsafe { at.cast::<Entry>().add(k + i).write(entry) };
         }
-    }
-    for (heap, first, k, n) in runs {
-        let to = u64::from(first) * size as u64;
-        stream.copy((buffer, (k * size) as u64), (heaps[&heap].handle, to), u64::from(n) * size as u64);
+        stream.copy((buffer, (k * size) as u64), (heaps[&heap].handle, u64::from(first) * size as u64), (run.len() * size) as u64);
+        k += run.len();
     }
     staging.keep(published);
     Some(staging)
@@ -3617,6 +3646,34 @@ mod tests {
     }
 
     #[test]
+    fn dirty_scan_finds_changes_in_blocks_and_partial_ranges() {
+        // Put a clean block before a block with mixed clears, rewrites and nulls.
+        // The last range also includes a forgotten null in its partial block.
+        let record = |tag, i, generation| [tag, i, generation, 0, 0, 0, 0, 0];
+        let records = [
+            record(VIEW_TAG, 1, 0), // outside the ranges
+            record(VIEW_TAG, 1, 2),
+            record(0, 1, 2),
+            record(VIEW_TAG, 0, 0),
+            record(0, 0, 0),
+            record(VIEW_TAG, 1, 3),
+            record(0, 1, 2),
+            record(VIEW_TAG, 4, 2),
+            record(VIEW_TAG, 7, 2),
+            record(VIEW_TAG, 1, 0), // gap between ranges
+            record(0, 0, 0),
+            record(VIEW_TAG, 0, 0),
+        ];
+        let key = (2u64 << 32) | 1;
+        let keys = [0, key, 0, 0, 0, key, key, (2u64 << 32) | 4, 0, 0, FORGOTTEN_KEY, 0].map(AtomicU64::new);
+        let start = records.as_ptr() as u64;
+        let step = size_of::<[u32; 8]>() as u64;
+
+        let (changed, _) = MetalHeap::scan_changed_ranges(&keys, &[(1, 9), (10, 20)], start, step);
+        assert_eq!(changed, [5u32, 6, 8, 10].map(|i| (i, start + u64::from(i) * step)));
+    }
+
+    #[test]
     fn buffer_views_take_their_ranges_from_their_descriptions() {
         // A raw SRV: R32_TYPELESS, buffer, mapping, pad, first 16, 64 elements, stride 0, flags RAW.
         let raw = [39, 1, 0x1688, 0, 16, 0, 64, 0, 1, 0];
@@ -3772,6 +3829,6 @@ mod tests {
         h.set(2, Entry::default(), true, None);
         drop(h);
         let late = LATE.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(!late.iter().any(|e| e.0 == at), "no entry is left for a heap made at its address");
+        assert!(!late.entries.iter().any(|e| e.0 == at), "no entry is left for a heap made at its address");
     }
 }
