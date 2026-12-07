@@ -4,6 +4,8 @@ Clean-room Xbox Series X|S (GDK) compatibility layer for Apple Silicon Macs and 
 
 User-supplied, unencrypted executables only. This repository contains no game files, keys, screenshots, title-specific patches, or DRM bypasses.
 
+**Fork focus:** The changes in this fork build on [upstream MacBox GDK](https://github.com/srt54558/macbox-gdk) and focus on Metal performance and memory usage to help run MacBox GDK on an Apple M1 Max Mac with 32 GB of unified memory.
+
 ## Quick Start (macOS Apple Silicon)
 
 ### Prerequisites
